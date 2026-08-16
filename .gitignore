@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# generated at runtime, never committed
+.generated/
+*.qgs
+*.qml
