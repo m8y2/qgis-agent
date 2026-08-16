@@ -1,6 +1,6 @@
 # qgis-agent
 
-A terminal app for telling an LLM to do GIS work in QGIS for you.
+A terminal app for doing GIS work in QGIS by asking for it in plain language.
 
 You type a request in plain language; the model discovers the right Processing
 algorithm, reads its real parameter schema, runs it headlessly through
@@ -37,7 +37,7 @@ Clipped to the boundary: 3,814 of 48,211 roads, EPSG:27700, in roads_city.gpkg.
 | `qgis_secrets.py` | provider registry and keychain-backed key storage |
 | `system_prompt.md` | the agent's briefing, filled in with your real install's details |
 
-The model itself comes from **your opencode Go subscription**: the app shells out
+Model access comes from whatever provider you connect: the app shells out
 to `opencode run --format json` with a generated config (`~/.qgis-agent/generated/`)
 that registers the QGIS MCP server and a dedicated `qgis` agent, then renders the
 event stream. Your global opencode config is not modified — it is merged with the
@@ -64,7 +64,7 @@ storage and "open in QGIS" paths are macOS-first; everything else is portable.
 ## Install
 
 ```bash
-git clone https://github.com/<you>/qgis-agent.git
+git clone https://github.com/m8y2/qgis-agent.git
 cd qgis-agent
 ./install.sh
 ```
@@ -97,7 +97,8 @@ the model, workspace and last context size, and your input line stays pinned at
 the bottom where nothing can overwrite it. Mouse wheel, PgUp/PgDn or Shift+↑/↓
 scroll; ↑/↓ recall previous prompts; ⌥←/→ move by word and Ctrl-A/E/K/U/W edit
 the line. **Ctrl-C quits**, or stops the turn first if one is running and quits
-on the next press; Ctrl-D and `/quit` also exit. Esc Esc stops a running turn
+on the next press; Ctrl-D and `/quit` also exit. However you leave, the app
+prints the command to resume that session. Esc Esc stops a running turn
 without quitting, and typing a new instruction mid-turn interrupts and redirects
 the agent.
 
@@ -120,7 +121,7 @@ qgis-agent "one-shot prompt"   run a single prompt and exit
 
 ```
 /help /new /connect /providers /disconnect /model /models /move /ws /ls /open
-/algos /tools /plugin /clean /cost /select /copy /mouse /thinking /effort
+/algos /tools /plugin /clean /cost /select /copy /thinking /mode /effort
 /resume /env /verbose /clear /quit
 ```
 
@@ -155,6 +156,33 @@ Initials work because matching falls back to a subsequence test. Subscription
 exactly — `opencode/deepseek-v4-flash-free` — is always honoured as-is. A name
 that matches nothing is rejected rather than saved. `/models` lists everything
 grouped by provider. The same matching applies to `-m/--model` on the command line.
+
+## First run
+
+The first launch walks through two things: connecting a model provider, and
+surveying your QGIS plugins. The plugin step shows you the exact prompt it will
+send to the model and asks before running it. Either step can be skipped and run
+later with `/connect` and `/plugin`. It happens once per installation.
+
+## Approving what the agent does
+
+`/mode` sets how much the agent may do unattended:
+
+```
+manual   ask before every action it takes
+auto     run the safe ones, ask before deleting or overwriting   (default)
+free     run everything without asking
+```
+
+Reading is never interrupted: searching algorithms, reading schemas, inspecting
+data and listing the workspace always run. Everything that writes, deletes,
+styles or opens QGIS goes through the mode. When asked, `y` allows once, `a`
+allows that tool for the rest of the session, `n` declines and tells the agent
+to ask what you would prefer instead. Deleting files always asks unless you are
+in `free`.
+
+The approval question is answered in the app, over a socket private to your
+user account, so the model never decides its own permissions.
 
 ## Connecting a model
 
@@ -236,8 +264,7 @@ drag to select what you have typed (copied on release), then type to replace the
 selection or Backspace to delete it.
 
 `/copy` puts the agent's last reply on the clipboard, Ctrl-V (`/select`) steps
-through whole messages with ↑/↓ so `y` copies one, and `/mouse` hands the mouse
-back to the terminal if you would rather use its native selection.
+through whole messages with ↑/↓ so `y` copies one,.
 
 ## Interrupting and steering
 
@@ -279,10 +306,10 @@ because `qgis_process` cannot read them.
 ## Showing results in QGIS
 
 `qgis_make_project` writes a real `.qgs` project rather than opening loose files,
-which is what makes two things reliable: **layer order** (specified top-first, so
-contours land above their DEM) and **zoom** (the canvas opens on the layer that
-just changed, not wherever the map was last sitting). Verified by loading the
-generated projects back through `qgis_process`.
+which is what makes layer order and zoom reliable. Order is specified top-first,
+so contours land above their DEM; the canvas opens on the layer that just
+changed rather than wherever the map was last sitting. Both are verified by
+loading the generated projects back through `qgis_process`.
 
 `qgis_style_layer` writes a `.qml` next to the data and `qgis_make_project`
 embeds it in the project, so styling cannot silently fail. It covers:

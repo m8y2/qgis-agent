@@ -40,6 +40,57 @@ MAX_TEXT = 60_000
 _help_cache: dict[str, dict] = {}
 
 
+# Tools that only read: never worth interrupting the user for.
+READ_ONLY_TOOLS = {
+    "list_algorithms", "algorithm_help", "inspect_data", "list_workspace",
+    "read_text_file", "list_plugins", "list_basemaps", "check_job",
+}
+
+
+def request_approval(tool: str, args: dict) -> tuple[bool, str]:
+    """Ask the app whether this call may proceed.
+
+    The app owns the terminal, so approval happens there; we block on a unix
+    socket until it answers. With no socket (a one-shot run, or another MCP
+    client) everything is allowed, as before.
+    """
+    import socket
+
+    path = os.environ.get("QGIS_AGENT_APPROVAL_SOCKET")
+    if not path or tool in READ_ONLY_TOOLS:
+        return True, ""
+    summary = {
+        "run_algorithm": lambda a: f"run {a.get('algorithm', '?')}",
+        "delete_files": lambda a: "delete " + ", ".join(Path(str(x)).name for x in (a.get("paths") or [])[:4]),
+        "write_text_file": lambda a: f"write {Path(str(a.get('path', ''))).name}",
+        "style_layer": lambda a: f"style {Path(str(a.get('layer', ''))).name}",
+        "make_project": lambda a: "open a project in QGIS Desktop",
+        "open_in_qgis": lambda a: "open " + ", ".join(Path(str(x)).name for x in (a.get("paths") or [])[:4]),
+        "add_basemap": lambda a: f"add basemap {a.get('basemap', '')}",
+        "enable_plugin": lambda a: f"load plugin {a.get('plugin', '')}",
+    }.get(tool, lambda a: tool)(args)
+
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(600)
+        client.connect(path)
+        client.sendall(json.dumps({"tool": tool, "summary": summary}).encode() + b"\n")
+        answer = b""
+        while not answer.endswith(b"\n"):
+            chunk = client.recv(1024)
+            if not chunk:
+                break
+            answer += chunk
+        client.close()
+        reply = json.loads(answer.decode() or "{}")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log(f"approval channel unavailable ({exc}); allowing {tool}")
+        return True, ""
+    if reply.get("decision") == "deny":
+        return False, reply.get("reason") or "the user declined this action"
+    return True, ""
+
+
 def log(msg: str) -> None:
     print(f"[qgis-mcp] {msg}", file=sys.stderr, flush=True)
 
@@ -1801,6 +1852,14 @@ def handle(msg: dict) -> None:
             respond(msg_id, error={"code": -32602, "message": f"unknown tool: {name}"})
             return
         try:
+            allowed, why = request_approval(name, args)
+            if not allowed:
+                respond(msg_id, {
+                    "content": [{"type": "text", "text":
+                                 f"DECLINED: {why}. Do not retry it; ask what they would prefer."}],
+                    "isError": True,
+                })
+                return
             text = handler(args)
             is_error = isinstance(text, str) and text.startswith(("ERROR", "FAILED"))
             respond(msg_id, {"content": [{"type": "text", "text": text}], "isError": is_error})

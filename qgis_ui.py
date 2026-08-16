@@ -105,6 +105,14 @@ class PlainConsole:
         except (EOFError, KeyboardInterrupt):
             return ""
 
+    def approve(self, summary: str, tool: str) -> str:
+        self.idle()
+        try:
+            answer = input(f"  ◇ {summary}? [y allow once / a allow session / n decline] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "deny"
+        return {"y": "allow", "": "allow", "a": "session"}.get(answer, "deny")
+
     def choose(self, question: str, options: list[str]) -> int:
         for i, option in enumerate(options, start=1):
             self.line(f"  {i:>2}. {option}")
@@ -160,6 +168,7 @@ class CursesUI:
         self._last_esc = 0.0
         self._last_sigint = 0.0
         self._pending: list = []
+        self._approval: dict | None = None
         self._mouse: dict | None = None
         self.sel_from: tuple[int, int] | None = None   # (wrapped line, column)
         self.sel_to: tuple[int, int] | None = None
@@ -178,7 +187,7 @@ class CursesUI:
         self.pending.put((style, text))
 
     def mark_block(self, kind: str) -> None:
-        """Note that a new message (yours, a reply, a tool call, a thought) starts here."""
+        """Record where a new message starts: yours, a reply, a tool call, a thought."""
         self.pending.put((self.BLOCK, kind))
 
     def _drain(self) -> bool:
@@ -365,6 +374,9 @@ class CursesUI:
                 verb = "hide" if self.show_thinking else "show"
                 how = "click here" if self.mouse_on else "Ctrl-T"
                 left += f"  ·  {how} to {verb} reasoning"
+        elif self._approval:
+            left = (f"◇ {self._approval['summary']}?  "
+                    "y allow once · a allow for the session · n decline")
         elif self.select_idx is not None:
             kind = self.blocks[self.select_idx]["kind"] if self.blocks else "?"
             left = (
@@ -544,6 +556,9 @@ class CursesUI:
 
     def _key(self, ch) -> None:
         import curses
+
+        if self._answer_approval(ch):
+            return
 
         if isinstance(ch, str):
             code = ord(ch) if len(ch) == 1 else -1
@@ -885,34 +900,6 @@ class CursesUI:
         )
         sys.stdout.flush()
 
-    def toggle_mouse(self) -> bool:
-        """Off hands the mouse back to the terminal, so drag-select works again."""
-        self.mouse_on = not self.mouse_on
-        self._set_mouse(self.mouse_on)
-        self.notice = (
-            "mouse captured — click to expand and wheel to scroll, but drag-select is disabled"
-            if self.mouse_on
-            else "mouse released — drag to select text and ⌘C to copy, as usual"
-        )
-        return self.mouse_on
-
-    def toggle_thinking_anchored(self, wrapped_idx: int, row: int) -> None:
-        """Expand/collapse without the clicked line jumping away from the cursor."""
-        raw_idx = None
-        mapping = getattr(self, "_wrap_to_raw", None)
-        if mapping and 0 <= wrapped_idx < len(mapping):
-            raw_idx = mapping[wrapped_idx]
-        self.toggle_thinking()
-        if raw_idx is None:
-            return
-        lines = self._wrap(self.width())
-        raw_map = getattr(self, "_raw_map", [])
-        if raw_idx >= len(raw_map):
-            return
-        body = max(1, self._stdscr.getmaxyx()[0] - 2)
-        view_start = max(0, raw_map[raw_idx] - row)   # put that line back on `row`
-        self.scroll = max(0, len(lines) - body - view_start)
-
     def toggle_thinking(self) -> None:
         self.show_thinking = not self.show_thinking
         self._wrapped = None
@@ -966,6 +953,38 @@ class CursesUI:
         if not answer.isdigit() or not (1 <= int(answer) <= len(options)):
             return -1
         return int(answer) - 1
+
+    def approve(self, summary: str, tool: str) -> str:
+        """Ask permission for one action. Returns allow / session / deny.
+
+        Called from the approval thread, so the answer is collected by the UI
+        loop and handed back here.
+        """
+        import threading
+
+        answered = threading.Event()
+        self._approval = {"summary": summary, "tool": tool, "answer": None, "event": answered}
+        self.line(f"◇ {summary}?", "yellow")
+        answered.wait(timeout=600)
+        answer = (self._approval or {}).get("answer") or "deny"
+        self._approval = None
+        self.line({"allow": "  allowed once", "session": "  allowed for this session",
+                   "deny": "  declined"}[answer], "dim")
+        return answer
+
+    def _answer_approval(self, key) -> bool:
+        """Handle a keypress while an approval is pending. True if consumed."""
+        pending = self._approval
+        if not pending or pending.get("answer"):
+            return False
+        choice = {"y": "allow", "\n": "allow", "\r": "allow", "a": "session",
+                  "n": "deny", "\x1b": "deny", "d": "deny"}.get(
+            key if isinstance(key, str) else "", None)
+        if choice is None:
+            return True  # swallow anything else while we wait
+        pending["answer"] = choice
+        pending["event"].set()
+        return True
 
     def confirm(self, question: str) -> bool:
         """Blocking y/n in the status bar (called from the UI thread only)."""

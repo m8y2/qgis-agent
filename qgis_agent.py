@@ -306,7 +306,8 @@ def global_mcp_names() -> list[str]:
     return [n for n in names if n != "qgis"]
 
 
-def render_config(workspace: Path, model: str, allow_bash: bool) -> Path:
+def render_config(workspace: Path, model: str, allow_bash: bool,
+                  approval_socket: str = "") -> Path:
     prompt_path = render_system_prompt(workspace)
     mcp: dict = {
         "qgis": {
@@ -316,6 +317,7 @@ def render_config(workspace: Path, model: str, allow_bash: bool) -> Path:
             "environment": {
                 "QGIS_AGENT_WORKSPACE": str(workspace),
                 "QGIS_AGENT_HOME": str(APP_HOME),
+                **({"QGIS_AGENT_APPROVAL_SOCKET": approval_socket} if approval_socket else {}),
                 **({"QGIS_PROCESS": os.environ["QGIS_PROCESS"]} if os.environ.get("QGIS_PROCESS") else {}),
             },
         }
@@ -562,6 +564,88 @@ def render_event(evt: dict, state: dict, verbose: bool, console) -> None:
 # --------------------------------------------------------------------------
 
 
+SETUP_PROMPT = """
+List my installed QGIS plugins and tell me, in three or four sentences, which of
+them you can drive from here and which are GUI-only. If any installed plugin
+provides Processing algorithms but is not loaded, load it. Do not run any
+geoprocessing.
+"""
+
+APPROVAL_MODES = {
+    "manual": "ask before every action the agent takes",
+    "auto": "run the safe ones, ask before deleting or overwriting",
+    "free": "run everything without asking",
+}
+
+ALWAYS_ASK = {"delete_files"}  # even on auto
+
+
+class Approvals:
+    """Answers the MCP server's approval questions over a unix socket."""
+
+    def __init__(self, console, mode: str = "auto"):
+        self.console = console
+        self.mode = mode if mode in APPROVAL_MODES else "auto"
+        self.session_allowed: set[str] = set()
+        self.path = str(APP_HOME / f"approve-{os.getpid()}.sock")
+        self._server = None
+
+    def start(self) -> str:
+        import socket
+        import threading
+
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        APP_HOME.mkdir(parents=True, exist_ok=True)
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(self.path)
+        os.chmod(self.path, 0o600)
+        self._server.listen(8)
+        threading.Thread(target=self._serve, daemon=True).start()
+        return self.path
+
+    def stop(self) -> None:
+        if self._server:
+            self._server.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    def _serve(self) -> None:
+        import json as _json
+
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            try:
+                data = conn.recv(65536).decode()
+                request = _json.loads(data or "{}")
+                decision = self.decide(request.get("tool", ""), request.get("summary", ""))
+                conn.sendall(_json.dumps({"decision": decision}).encode() + b"\n")
+            except (OSError, ValueError):
+                pass
+            finally:
+                conn.close()
+
+    def decide(self, tool: str, summary: str) -> str:
+        if self.mode == "free":
+            return "allow"
+        if tool in self.session_allowed:
+            return "allow"
+        if self.mode == "auto" and tool not in ALWAYS_ASK:
+            return "allow"
+        answer = self.console.approve(summary or tool, tool)
+        if answer == "session":
+            self.session_allowed.add(tool)
+            return "allow"
+        return "allow" if answer == "allow" else "deny"
+
+
 class Agent:
     def __init__(self, workspace: Path, model: str, allow_bash: bool, verbose: bool, console):
         self.workspace = workspace
@@ -571,6 +655,7 @@ class Agent:
         self.console = console
         self.session: str | None = None
         self.first_turn = True
+        self.approval_socket = ""
         self.config_path = render_config(workspace, model, allow_bash)
         self.last_ctx = 0
         self.total_billed = 0
@@ -582,7 +667,8 @@ class Agent:
         self._cancel_quiet = False
 
     def refresh_config(self) -> None:
-        self.config_path = render_config(self.workspace, self.model, self.allow_bash)
+        self.config_path = render_config(self.workspace, self.model, self.allow_bash,
+                                         self.approval_socket)
 
     def env(self) -> dict:
         env = dict(os.environ)
@@ -748,9 +834,9 @@ COMMANDS = {
     "/cost": "token usage so far in this run",
     "/select": "copy a whole message without the mouse (Ctrl-V; ↑↓ choose, y copy)",
     "/copy": "copy the agent's last reply to the clipboard",
-    "/mouse": "release the mouse so you can drag-select text (disables click and wheel)",
     "/thinking": "show or hide the model's reasoning (or click a 'thought' line)",
     "/effort": "how hard the model thinks: minimal|low|medium|high|max|default",
+    "/mode": "approval mode: manual (ask every time), auto (default), free (never ask)",
     "/resume": "print the command that resumes this session elsewhere",
     "/clear": "clear the screen",
     "/quit": "exit (also: /exit, Ctrl-C, Ctrl-D)",
@@ -873,6 +959,8 @@ def connect_provider(agent: Agent, console, arg: str = "") -> None:
     """Walk the user through adding a provider, storing the key in the keychain."""
     catalogue = list(secrets.KNOWN_PROVIDERS.items())
     labels = [f"{meta['name']:<22} key from {meta['hint']}" for _, meta in catalogue]
+    endpoints = list(secrets.ENDPOINT_PRESETS.items())
+    labels += [f"{meta['name']:<22} {meta['base_url']}" for _, meta in endpoints]
     labels += [f"{meta['name']:<22} {meta['base_url']}" for meta in secrets.LOCAL_PRESETS.values()]
     labels.append("Custom OpenAI-compatible endpoint (any host or local server)")
 
@@ -885,8 +973,9 @@ def connect_provider(agent: Agent, console, arg: str = "") -> None:
         say("  cancelled", "dim")
         return
 
-    locals_start = len(catalogue)
-    if pick < locals_start:                                   # a known cloud provider
+    endpoints_start = len(catalogue)
+    locals_start = endpoints_start + len(endpoints)
+    if pick < endpoints_start:                                # a known cloud provider
         provider, meta = catalogue[pick]
         key = console.ask(f"Paste your {meta['name']} API key:", secret=True)
         if not key:
@@ -894,6 +983,15 @@ def connect_provider(agent: Agent, console, arg: str = "") -> None:
             return
         where = secrets.connect(provider, secret=key)
         say(f"  {meta['name']} connected — key stored in the {where}", "green")
+    elif pick < locals_start:                                  # a vendor endpoint
+        provider, meta = endpoints[pick - endpoints_start]
+        base = console.ask(f"Base URL [{meta['base_url']}]:") or meta["base_url"]
+        models = console.ask(f"Model name(s), comma separated [{meta['example_model']}]:") or meta["example_model"]
+        key = console.ask("API key:", secret=True)
+        where = secrets.connect(provider, secret=key or None, base_url=base,
+                                models=[m.strip() for m in models.split(",") if m.strip()],
+                                display=meta["name"])
+        say(f"  {meta['name']} connected at {base}" + (f" — key stored in the {where}" if key else ""), "green")
     elif pick < locals_start + len(secrets.LOCAL_PRESETS):     # a local runtime
         provider = list(secrets.LOCAL_PRESETS)[pick - locals_start]
         meta = secrets.LOCAL_PRESETS[provider]
@@ -1172,12 +1270,23 @@ def handle_command(line: str, agent: Agent, console) -> bool:
                 console.copy_selection()
                 console.select_idx = keep
                 say(f"  {console.notice}", "green")
-    elif cmd == "/mouse":
-        if hasattr(console, "toggle_mouse"):
-            console.toggle_mouse()
-            say(f"  {console.notice}", "dim")
+    elif cmd == "/mode":
+        approvals = getattr(agent, "approvals", None)
+        if not approvals:
+            say("  approvals are only available in the full-screen app", "yellow")
+        elif not arg:
+            say(f"  mode: {approvals.mode}")
+            for name, meaning in APPROVAL_MODES.items():
+                say(f"    {name:<7} {meaning}", "dim")
+        elif arg.lower() not in APPROVAL_MODES:
+            say(f"  pick one of: {', '.join(APPROVAL_MODES)}", "yellow")
         else:
-            say("  --plain mode never captures the mouse", "dim")
+            approvals.mode = arg.lower()
+            approvals.session_allowed.clear()
+            settings = load_settings()
+            settings["approval_mode"] = approvals.mode
+            save_settings(settings)
+            say(f"  approval mode: {approvals.mode} — {APPROVAL_MODES[approvals.mode]} (saved)", "green")
     elif cmd == "/effort":
         levels = ("minimal", "low", "medium", "high", "max", "default")
         if not arg:
@@ -1238,6 +1347,44 @@ class App:
         banner(self.agent, self.versions, self.algo_count, self.ui)
         self.status()
         self.ui.draw()
+        if not load_settings().get("setup_done"):
+            self.first_run()
+
+    def first_run(self) -> None:
+        """Once per installation: connect a model, then survey the QGIS plugins."""
+        ui = self.ui
+        ui.line("First run — two things to set up.", "bold")
+        ui.line()
+
+        if not secrets.status():
+            ui.line("1. A model. Without one the agent cannot do anything.", "")
+            if ui.confirm("Connect a provider now?"):
+                connect_provider(self.agent, ui)
+            else:
+                ui.line("  skipped — run /connect when you are ready", "dim")
+        else:
+            ui.line("1. Model provider: already connected.", "dim")
+
+        ui.line()
+        ui.line("2. Your QGIS plugins. I can look at what you have installed, load the", "")
+        ui.line("   ones that provide Processing algorithms, and write what it finds into", "")
+        ui.line("   the agent's briefing so it knows what is available on this machine.", "")
+        ui.line()
+        ui.line("   It will send this to the model:", "dim")
+        for line in SETUP_PROMPT.strip().splitlines():
+            ui.line(f"     {line}", "dim")
+        ui.line()
+        if ui.confirm("Run that now?"):
+            setup_plugins(self.agent)
+            self.on_submit(SETUP_PROMPT.strip())
+        else:
+            ui.line("  skipped — /plugin runs it later", "dim")
+
+        settings = load_settings()
+        settings["setup_done"] = True
+        save_settings(settings)
+        ui.line()
+        ui.line("Setup done. Ask for geoprocessing whenever you are ready.", "green")
 
     def busy(self) -> bool:
         return bool(self.worker and self.worker.is_alive())
@@ -1472,8 +1619,14 @@ def main() -> None:
     ui = CursesUI(args.verbose)
     CONSOLE = ui
     agent = build_agent(ui)
+    agent.approvals = Approvals(ui, settings.get("approval_mode", "auto"))
+    agent.approval_socket = agent.approvals.start()
+    agent.refresh_config()
     app = App(ui, agent, versions, algo_count)
-    ui.run(app.setup)
+    try:
+        ui.run(app.setup)
+    finally:
+        agent.approvals.stop()
     farewell(agent)
 
 

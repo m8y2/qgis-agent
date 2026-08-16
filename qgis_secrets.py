@@ -24,6 +24,8 @@ FALLBACK_FILE = qc.APP_HOME / "credentials.json"
 KNOWN_PROVIDERS: dict[str, dict] = {
     "anthropic": {"name": "Anthropic (Claude)", "env": "ANTHROPIC_API_KEY",
                   "hint": "console.anthropic.com/settings/keys"},
+    "opencode": {"name": "opencode Zen", "env": "OPENCODE_API_KEY",
+                 "hint": "opencode.ai/auth — or run: opencode auth login"},
     "openai": {"name": "OpenAI", "env": "OPENAI_API_KEY",
                "hint": "platform.openai.com/api-keys"},
     "google": {"name": "Google (Gemini)", "env": "GEMINI_API_KEY",
@@ -37,6 +39,16 @@ KNOWN_PROVIDERS: dict[str, dict] = {
 }
 
 # Local runtimes speak the OpenAI API; no key needed by default.
+# Endpoints that speak a vendor API directly, for gateways and proxies.
+ENDPOINT_PRESETS: dict[str, dict] = {
+    "anthropic-endpoint": {"name": "Anthropic API endpoint (custom base URL)",
+                           "base_url": "https://api.anthropic.com/v1",
+                           "example_model": "claude-sonnet-4-5"},
+    "openai-endpoint": {"name": "OpenAI API endpoint (custom base URL)",
+                        "base_url": "https://api.openai.com/v1",
+                        "example_model": "gpt-4o"},
+}
+
 LOCAL_PRESETS: dict[str, dict] = {
     "ollama": {"name": "Ollama (local)", "base_url": "http://localhost:11434/v1",
                "example_model": "llama3.2"},
